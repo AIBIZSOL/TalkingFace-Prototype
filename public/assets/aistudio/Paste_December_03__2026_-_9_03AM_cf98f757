@@ -1,0 +1,1592 @@
+Here is a complete architectural blueprint and full-stack **TypeScript** implementation (React + Vite frontend, Express + Node.js backend, and shared TypeScript contracts) for your dual-mode (**English** / **Traditional Chinese**) Gemini-powered Talking Face application.
+
+---
+
+### 1. System Architecture
+
+The system uses a **3-tier decoupled pipeline** with an **Adapter Pattern** for the lip-sync engine so you can develop immediately in audio-preview mode and plug in a GPU renderer (**SadTalker**, **Ditto**, or a **Cloud Avatar API**) without changing the frontend or Gemini logic.
+
+```text
+┌───────────────────────────────────────────────────────────────────────────┐
+│                    FRONTEND (React + TypeScript + Vite)                   │
+│  ┌──────────────────────┐  ┌───────────────────┐  ┌────────────────────┐  │
+│  │ Avatar Configurator  │  │   Talking Stage   │  │     Chat Panel     │  │
+│  │ • Photo Upload       │  │ • Idle Portrait   │  │ • EN / 繁中 Toggle  │  │
+│  │ • Voice Selector     │  │ • Lip-Sync Video  │  │ • Mic (Web Speech) │  │
+│  └──────────┬───────────┘  └─────────▲─────────┘  └─────────┬──────────┘  │
+└─────────────┼────────────────────────┼──────────────────────┼─────────────┘
+              │ POST /api/avatar/photo │  JSON { videoUrl,    │ POST /api/talk
+              ▼                        │   audioUrl, reply }  ▼
+┌──────────────────────────────────────┴────────────────────────────────────┐
+│                   BACKEND ORCHESTRATOR (Node.js + Express + TS)           │
+│                                                                           │
+│  1. Session Store ──► Persists Photo Path, Voice ID, & Chat History       │
+│  2. Gemini Chat   ──► @google/genai (gemini-3.8-flash)                    │
+│                       Applies mode-locked system prompt (EN vs. 繁體中文) │
+│  3. Gemini TTS    ──► @google/genai v1beta (gemini-3.8-flash-lite-tts)    │
+│                       Same voiceName across both languages -> reply.wav   │
+│  4. LipSync Adapter ─┬─► [mock-audio]  Returns audio only (no GPU dev)    │
+│                      ├─► [sadtalker]   Calls local Python/GPU -> .mp4     │
+│                      └─► [http-worker] Calls Ditto / Cloud API -> .mp4    │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+#### Key Architectural Decisions
+* **Stateless History Injection (`generateContent` vs locked chat):** Rather than locking a Gemini chat object at session start, the backend stores turns in `SessionStore` and injects the active mode's `systemInstruction` on every request. This allows the user to **switch between English and Traditional Chinese mid-conversation** while keeping conversational memory intact.
+* **Unified Voice Identity:** Gemini TTS (`v1beta`) uses the same `voiceName` (e.g., `Kore`) across both `en-US` and `cmn-tw`, ensuring the avatar sounds like one bilingual person rather than two different voices.
+* **Pluggable Lip-Sync Layer:** Driven strictly by `.wav` audio via `ILipSyncAdapter`, meaning the lip-sync renderer handles English and Mandarin/Cantonese phonemes automatically.
+
+---
+
+### 2. Features Included
+
+1. **Photo Avatar Configurator:** Upload and persist a custom portrait photo, choose a Gemini prebuilt voice (`Kore`, `Puck`, `Zephyr`, `Fenrir`, `Aoede`), and preview the configured avatar.
+2. **Bilingual Mode Switcher (`en` vs. `zh-TW`):**
+   * **English Mode:** Prompts Gemini for concise spoken English (`en-US` TTS).
+   * **Traditional Chinese Mode (`繁體中文`):** Prompts Gemini for natural spoken Taiwanese Mandarin (`cmn-tw` TTS) without markdown/emojis that break speech synthesis.
+3. **Seamless Talking Stage:** Displays the static photo while idle, automatically cross-fades to the generated lip-synced `<video>` while speaking, and returns to the idle portrait on completion (with a Replay button and audio-pulse fallback when running without a GPU).
+4. **Bilingual Voice Dictation (Optional Mic):** Uses the browser's Web Speech API synced to `en-US` or `zh-TW` depending on the active mode.
+5. **Latency & Pipeline Telemetry:** Returns per-stage timing (`chatMs`, `ttsMs`, `lipSyncMs`) to the UI for debugging bottlenecks.
+
+---
+
+### 3. Monorepo File Structure
+
+```text
+talking-face-app/
+├── package.json                          # NPM workspaces & concurrent dev runner
+├── .env.example                          # API keys & lip-sync provider config
+├── shared/
+│   ├── package.json
+│   └── src/
+│       └── index.ts                      # Shared TypeScript interfaces
+├── backend/
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── storage/                          # Auto-created at runtime (uploads, audio, videos)
+│   └── src/
+│       ├── server.ts                     # Express entrypoint & static /media hosting
+│       ├── config/
+│       │   ├── env.ts                    # Typed environment variables
+│       │   └── modes.ts                  # EN & Traditional Chinese prompts + TTS codes
+│       ├── routes/
+│       │   ├── avatar.routes.ts          # Photo upload & voice configuration endpoints
+│       │   └── talk.routes.ts            # Chat -> TTS -> LipSync orchestration endpoint
+│       └── services/
+│           ├── sessionStore.service.ts   # In-memory avatar config & chat history
+│           ├── geminiChat.service.ts     # Bilingual Gemini LLM service
+│           ├── geminiTts.service.ts      # Gemini v1beta WAV speech synthesis
+│           └── lipSync/
+│               ├── lipSync.types.ts      # Adapter contract
+│               ├── mockAudio.adapter.ts  # Zero-GPU dev fallback
+│               ├── sadTalker.adapter.ts  # Local SadTalker CLI integration
+│               ├── httpWorker.adapter.ts # External Ditto / Cloud GPU HTTP bridge
+│               └── lipSync.factory.ts    # Selects adapter from env
+└── frontend/
+    ├── package.json
+    ├── tsconfig.json
+    ├── vite.config.ts                    # Proxies /api and /media to backend:4000
+    ├── index.html
+    └── src/
+        ├── main.tsx
+        ├── index.css                     # Tailwind CSS v4 + pulse animations
+        ├── App.tsx                       # Main 2-column workspace
+        ├── services/
+        │   └── api.ts                    # Typed HTTP client
+        └── components/
+            ├── ModeToggle.tsx            # English / 繁體中文 mode switch
+            ├── AvatarConfigurator.tsx    # Photo uploader & voice selector
+            ├── TalkingStage.tsx          # Portrait + lip-sync video player
+            └── ChatPanel.tsx             # Transcript, text/mic input, stage status
+```
+
+---
+
+### 4. Root & Shared Package Implementation
+
+#### `package.json` (root)
+```json
+{
+  "name": "talking-face-app",
+  "private": true,
+  "workspaces": ["shared", "backend", "frontend"],
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,magenta \"npm --workspace=backend run dev\" \"npm --workspace=frontend run dev\"",
+    "build": "npm --workspace=backend run build && npm --workspace=frontend run build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
+```
+
+#### `.env.example`
+```env
+PORT=4000
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_CHAT_MODEL=gemini-3.8-flash
+GEMINI_TTS_MODEL=gemini-3.8-flash-lite-tts
+
+# Options: "mock-audio" | "sadtalker" | "http-worker"
+LIPSYNC_PROVIDER=mock-audio
+
+# Used only if LIPSYNC_PROVIDER=sadtalker
+SADTALKER_PYTHON=python
+SADTALKER_SCRIPT=./SadTalker/inference.py
+
+# Used only if LIPSYNC_PROVIDER=http-worker (e.g., local Ditto FastAPI or cloud wrapper)
+LIPSYNC_WORKER_URL=http://localhost:8000/animate
+```
+
+#### `shared/package.json`
+```json
+{
+  "name": "@talking-face/shared",
+  "version": "1.0.0",
+  "main": "src/index.ts",
+  "types": "src/index.ts"
+}
+```
+
+#### `shared/src/index.ts`
+```typescript
+export type ChatMode = 'en' | 'zh-TW';
+
+export type LipSyncProviderName = 'mock-audio' | 'sadtalker' | 'http-worker';
+
+export type VoiceName = 'Kore' | 'Puck' | 'Zephyr' | 'Fenrir' | 'Aoede';
+
+export interface AvatarConfig {
+  photoUrl: string | null;
+  voiceName: VoiceName;
+  lipSyncProvider: LipSyncProviderName;
+}
+
+export interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  mode: ChatMode;
+  text: string;
+  audioUrl?: string;
+  videoUrl?: string | null;
+  createdAt: string;
+}
+
+export interface TalkRequest {
+  sessionId: string;
+  message: string;
+  mode: ChatMode;
+}
+
+export interface TalkResponse {
+  turn: ChatTurn;
+  metrics: {
+    chatMs: number;
+    ttsMs: number;
+    lipSyncMs: number;
+  };
+}
+```
+
+---
+
+### 5. Backend Implementation (`backend/`)
+
+#### `backend/package.json`
+```json
+{
+  "name": "@talking-face/backend",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@google/genai": "^2.24.0",
+    "@talking-face/shared": "*",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.1",
+    "uuid": "^11.0.5"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
+```
+
+#### `backend/tsconfig.json`
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "dist",
+    "rootDir": "src",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*"]
+}
+```
+
+#### `backend/src/config/env.ts`
+```typescript
+import path from 'node:path';
+import dotenv from 'dotenv';
+import type { LipSyncProviderName } from '@talking-face/shared';
+
+dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
+dotenv.config();
+
+function requireEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+export const env = {
+  port: Number(process.env.PORT ?? 4000),
+  geminiApiKey: requireEnv('GEMINI_API_KEY'),
+  geminiChatModel: process.env.GEMINI_CHAT_MODEL ?? 'gemini-3.8-flash',
+  geminiTtsModel: process.env.GEMINI_TTS_MODEL ?? 'gemini-3.8-flash-lite-tts',
+  lipSyncProvider: (process.env.LIPSYNC_PROVIDER ?? 'mock-audio') as LipSyncProviderName,
+  sadTalkerPython: process.env.SADTALKER_PYTHON ?? 'python',
+  sadTalkerScript: process.env.SADTALKER_SCRIPT ?? './SadTalker/inference.py',
+  lipSyncWorkerUrl: process.env.LIPSYNC_WORKER_URL ?? 'http://localhost:8000/animate',
+  storageDir: path.resolve(process.cwd(), 'storage'),
+};
+```
+
+#### `backend/src/config/modes.ts`
+```typescript
+import type { ChatMode } from '@talking-face/shared';
+
+export interface ModeConfig {
+  label: string;
+  languageCode: string;
+  ttsStyle: string;
+  systemInstruction: string;
+}
+
+export const MODE_CONFIGS: Record<ChatMode, ModeConfig> = {
+  en: {
+    label: 'English',
+    languageCode: 'en-US',
+    ttsStyle: 'warm, natural, conversational',
+    systemInstruction: [
+      'You are an expressive, friendly virtual avatar.',
+      'ALWAYS reply in natural, spoken English.',
+      'Keep replies concise (1 to 3 short sentences) so speech synthesis feels responsive.',
+      'NEVER output markdown, bullet points, asterisks, emojis, or stage directions.',
+    ].join(' '),
+  },
+  'zh-TW': {
+    label: '繁體中文 (Traditional Chinese)',
+    languageCode: 'cmn-tw',
+    ttsStyle: 'warm, natural, Taiwanese Mandarin conversational accent',
+    systemInstruction: [
+      '你是一位親切且自然的虛擬人像助理。',
+      '請務必全程使用繁體中文（符合台灣國語自然口語習慣）回答。',
+      '回覆請簡短精煉（1到3句話），適合直接轉換為語音播放。',
+      '絕對不要使用 Markdown、項目符號、星號、表情符號或任何括號動作描述。',
+    ].join(' '),
+  },
+};
+```
+
+#### `backend/src/services/sessionStore.service.ts`
+```typescript
+import type { AvatarConfig, ChatTurn, VoiceName } from '@talking-face/shared';
+import { env } from '../config/env.js';
+
+interface AvatarInternalState {
+  photoDiskPath: string | null;
+  photoUrl: string | null;
+  voiceName: VoiceName;
+}
+
+class SessionStore {
+  private avatar: AvatarInternalState = {
+    photoDiskPath: null,
+    photoUrl: null,
+    voiceName: 'Kore',
+  };
+
+  private histories = new Map<string, ChatTurn[]>();
+
+  getAvatarConfig(): AvatarConfig {
+    return {
+      photoUrl: this.avatar.photoUrl,
+      voiceName: this.avatar.voiceName,
+      lipSyncProvider: env.lipSyncProvider,
+    };
+  }
+
+  getPhotoDiskPath(): string | null {
+    return this.avatar.photoDiskPath;
+  }
+
+  getVoiceName(): VoiceName {
+    return this.avatar.voiceName;
+  }
+
+  setPhoto(diskPath: string, publicUrl: string): AvatarConfig {
+    this.avatar.photoDiskPath = diskPath;
+    this.avatar.photoUrl = publicUrl;
+    return this.getAvatarConfig();
+  }
+
+  setVoice(voiceName: VoiceName): AvatarConfig {
+    this.avatar.voiceName = voiceName;
+    return this.getAvatarConfig();
+  }
+
+  getHistory(sessionId: string): ChatTurn[] {
+    return this.histories.get(sessionId) ?? [];
+  }
+
+  appendTurns(sessionId: string, turns: ChatTurn[]): void {
+    const existing = this.getHistory(sessionId);
+    // Keep last 20 turns to bound token growth
+    this.histories.set(sessionId, [...existing, ...turns].slice(-20));
+  }
+
+  clearHistory(sessionId: string): void {
+    this.histories.delete(sessionId);
+  }
+}
+
+export const sessionStore = new SessionStore();
+```
+
+#### `backend/src/services/geminiChat.service.ts`
+```typescript
+import { GoogleGenAI, type Content } from '@google/genai';
+import type { ChatMode, ChatTurn } from '@talking-face/shared';
+import { env } from '../config/env.js';
+import { MODE_CONFIGS } from '../config/modes.js';
+
+const ai = new GoogleGenAI({ apiKey: env.geminiApiKey });
+
+export async function generateChatReply(
+  userMessage: string,
+  mode: ChatMode,
+  history: ChatTurn[],
+): Promise<string> {
+  const modeCfg = MODE_CONFIGS[mode];
+
+  const contents: Content[] = [
+    ...history.map((turn) => ({
+      role: turn.role === 'user' ? ('user' as const) : ('model' as const),
+      parts: [{ text: turn.text }],
+    })),
+    {
+      role: 'user',
+      parts: [{ text: userMessage }],
+    },
+  ];
+
+  const response = await ai.models.generateContent({
+    model: env.geminiChatModel,
+    contents,
+    config: {
+      systemInstruction: modeCfg.systemInstruction,
+      temperature: 0.7,
+    },
+  });
+
+  const text = response.text?.trim();
+  if (!text) {
+    throw new Error('Gemini returned an empty response.');
+  }
+
+  // Defensive cleanup in case any stray markdown slips through
+  return text.replace(/[*_`#]/g, '').trim();
+}
+```
+
+#### `backend/src/services/geminiTts.service.ts`
+```typescript
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { GoogleGenAI } from '@google/genai';
+import type { ChatMode, VoiceName } from '@talking-face/shared';
+import { env } from '../config/env.js';
+import { MODE_CONFIGS } from '../config/modes.js';
+
+// Gemini 3.8 TTS models require v1beta
+const ttsAi = new GoogleGenAI({
+  apiKey: env.geminiApiKey,
+  httpOptions: { apiVersion: 'v1beta' },
+});
+
+function wrapPcmAsWav(pcm: Buffer, sampleRate = 24000, channels = 1, bitDepth = 16): Buffer {
+  const byteRate = (sampleRate * channels * bitDepth) / 8;
+  const blockAlign = (channels * bitDepth) / 8;
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20);  // PCM format
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitDepth, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+
+  return Buffer.concat([header, pcm]);
+}
+
+export async function synthesizeSpeechWav(
+  text: string,
+  mode: ChatMode,
+  voiceName: VoiceName,
+  outputFilename: string,
+): Promise<{ diskPath: string; publicUrl: string }> {
+  const modeCfg = MODE_CONFIGS[mode];
+
+  const response = await ttsAi.models.generateContent({
+    model: env.geminiTtsModel,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text,
+            speechMetadata: { style: modeCfg.ttsStyle },
+          } as Record<string, unknown>,
+        ],
+      },
+    ],
+    config: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        languageCode: modeCfg.languageCode,
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName,
+          },
+        },
+      },
+    },
+  });
+
+  const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!base64Audio) {
+    throw new Error('Gemini TTS did not return audio data.');
+  }
+
+  const rawBuffer = Buffer.from(base64Audio, 'base64');
+  const isWav = rawBuffer.subarray(0, 4).toString('ascii') === 'RIFF';
+  const wavBuffer = isWav ? rawBuffer : wrapPcmAsWav(rawBuffer);
+
+  const audioDir = path.join(env.storageDir, 'audio');
+  await fs.mkdir(audioDir, { recursive: true });
+
+  const diskPath = path.join(audioDir, outputFilename);
+  await fs.writeFile(diskPath, wavBuffer);
+
+  return {
+    diskPath,
+    publicUrl: `/media/audio/${outputFilename}`,
+  };
+}
+```
+
+#### Lip-Sync Adapters (`backend/src/services/lipSync/`)
+
+**`lipSync.types.ts`**
+```typescript
+export interface LipSyncInput {
+  photoDiskPath: string;
+  audioDiskPath: string;
+  outputFilename: string;
+}
+
+export interface LipSyncOutput {
+  videoUrl: string | null;
+}
+
+export interface ILipSyncAdapter {
+  animate(input: LipSyncInput): Promise<LipSyncOutput>;
+}
+```
+
+**`mockAudio.adapter.ts`** (for instant testing without a GPU)
+```typescript
+import type { ILipSyncAdapter, LipSyncInput, LipSyncOutput } from './lipSync.types.js';
+
+export class MockAudioAdapter implements ILipSyncAdapter {
+  async animate(_input: LipSyncInput): Promise<LipSyncOutput> {
+    // Returns null videoUrl; the frontend falls back to playing audioUrl
+    // with an animated speaking indicator around the uploaded photo.
+    return { videoUrl: null };
+  }
+}
+```
+
+**`sadTalker.adapter.ts`** (for local GPU SadTalker execution)
+```typescript
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { env } from '../../config/env.js';
+import type { ILipSyncAdapter, LipSyncInput, LipSyncOutput } from './lipSync.types.js';
+
+export class SadTalkerAdapter implements ILipSyncAdapter {
+  async animate(input: LipSyncInput): Promise<LipSyncOutput> {
+    const videosDir = path.join(env.storageDir, 'videos');
+    const tempDir = path.join(videosDir, `job_${Date.now()}`);
+    await fs.mkdir(tempDir, { recursive: true });
+
+    await new Promise<void>((resolve, reject) => {
+      const proc = spawn(env.sadTalkerPython, [
+        env.sadTalkerScript,
+        '--driven_audio', input.audioDiskPath,
+        '--source_image', input.photoDiskPath,
+        '--result_dir', tempDir,
+        '--still',
+        '--preprocess', 'full',
+        '--enhancer', 'gfpgan',
+      ]);
+
+      let stderr = '';
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+
+      proc.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`SadTalker exited (${code}): ${stderr}`));
+      });
+    });
+
+    const files = await fs.readdir(tempDir);
+    const mp4File = files.find((f) => f.endsWith('.mp4'));
+    if (!mp4File) {
+      throw new Error('SadTalker completed but no .mp4 file was produced.');
+    }
+
+    const finalPath = path.join(videosDir, input.outputFilename);
+    await fs.rename(path.join(tempDir, mp4File), finalPath);
+    await fs.rm(tempDir, { recursive: true, force: true });
+
+    return { videoUrl: `/media/videos/${input.outputFilename}` };
+  }
+}
+```
+
+**`httpWorker.adapter.ts`** (for Ditto / EchoMimic / Cloud GPU microservice)
+```typescript
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { env } from '../../config/env.js';
+import type { ILipSyncAdapter, LipSyncInput, LipSyncOutput } from './lipSync.types.js';
+
+export class HttpWorkerAdapter implements ILipSyncAdapter {
+  async animate(input: LipSyncInput): Promise<LipSyncOutput> {
+    const [photoBytes, audioBytes] = await Promise.all([
+      fs.readFile(input.photoDiskPath),
+      fs.readFile(input.audioDiskPath),
+    ]);
+
+    const form = new FormData();
+    form.append('image', new Blob([photoBytes]), path.basename(input.photoDiskPath));
+    form.append('audio', new Blob([audioBytes], { type: 'audio/wav' }), path.basename(input.audioDiskPath));
+
+    const res = await fetch(env.lipSyncWorkerUrl, {
+      method: 'POST',
+      body: form,
+    });
+
+    if (!res.ok) {
+      throw new Error(`LipSync worker error (${res.status}): ${await res.text()}`);
+    }
+
+    const videoBuffer = Buffer.from(await res.arrayBuffer());
+    const videosDir = path.join(env.storageDir, 'videos');
+    await fs.mkdir(videosDir, { recursive: true });
+
+    const finalPath = path.join(videosDir, input.outputFilename);
+    await fs.writeFile(finalPath, videoBuffer);
+
+    return { videoUrl: `/media/videos/${input.outputFilename}` };
+  }
+}
+```
+
+**`lipSync.factory.ts`**
+```typescript
+import { env } from '../../config/env.js';
+import { HttpWorkerAdapter } from './httpWorker.adapter.js';
+import type { ILipSyncAdapter } from './lipSync.types.js';
+import { MockAudioAdapter } from './mockAudio.adapter.js';
+import { SadTalkerAdapter } from './sadTalker.adapter.js';
+
+export function createLipSyncAdapter(): ILipSyncAdapter {
+  switch (env.lipSyncProvider) {
+    case 'sadtalker':
+      return new SadTalkerAdapter();
+    case 'http-worker':
+      return new HttpWorkerAdapter();
+    case 'mock-audio':
+    default:
+      return new MockAudioAdapter();
+  }
+}
+```
+
+#### Routes & Server (`backend/src/routes/` & `server.ts`)
+
+**`backend/src/routes/avatar.routes.ts`**
+```typescript
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { Router } from 'express';
+import multer from 'multer';
+import type { VoiceName } from '@talking-face/shared';
+import { env } from '../config/env.js';
+import { sessionStore } from '../services/sessionStore.service.js';
+
+const uploadDir = path.join(env.storageDir, 'uploads');
+await fs.mkdir(uploadDir, { recursive: true });
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname) || '.jpg';
+      cb(null, `avatar_${Date.now()}${ext}`);
+    },
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith('image/')) cb(null, true);
+    else cb(new Error('Only image files are allowed.'));
+  },
+});
+
+export const avatarRouter = Router();
+
+avatarRouter.get('/', (_req, res) => {
+  res.json(sessionStore.getAvatarConfig());
+});
+
+avatarRouter.post('/photo', upload.single('photo'), (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'No photo uploaded.' });
+    return;
+  }
+  const publicUrl = `/media/uploads/${req.file.filename}`;
+  const config = sessionStore.setPhoto(req.file.path, publicUrl);
+  res.json(config);
+});
+
+avatarRouter.patch('/config', (req, res) => {
+  const { voiceName } = req.body as { voiceName?: VoiceName };
+  if (!voiceName) {
+    res.status(400).json({ error: 'voiceName is required.' });
+    return;
+  }
+  res.json(sessionStore.setVoice(voiceName));
+});
+```
+
+**`backend/src/routes/talk.routes.ts`**
+```typescript
+import { Router } from 'express';
+import { v4 as uuidv4 } from 'uuid';
+import type { ChatTurn, TalkRequest, TalkResponse } from '@talking-face/shared';
+import { generateChatReply } from '../services/geminiChat.service.js';
+import { synthesizeSpeechWav } from '../services/geminiTts.service.js';
+import { createLipSyncAdapter } from '../services/lipSync/lipSync.factory.js';
+import { sessionStore } from '../services/sessionStore.service.js';
+
+export const talkRouter = Router();
+const lipSyncAdapter = createLipSyncAdapter();
+
+talkRouter.post('/', async (req, res, next) => {
+  try {
+    const { sessionId, message, mode } = req.body as TalkRequest;
+
+    if (!sessionId || !message?.trim()) {
+      res.status(400).json({ error: 'sessionId and message are required.' });
+      return;
+    }
+
+    const photoDiskPath = sessionStore.getPhotoDiskPath();
+    if (!photoDiskPath) {
+      res.status(400).json({ error: 'Please upload a portrait photo first.' });
+      return;
+    }
+
+    const history = sessionStore.getHistory(sessionId);
+
+    // 1. Gemini LLM (English or Traditional Chinese mode)
+    const chatStart = performance.now();
+    const replyText = await generateChatReply(message.trim(), mode, history);
+    const chatMs = Math.round(performance.now() - chatStart);
+
+    // 2. Gemini TTS (Single voice across both modes)
+    const turnId = uuidv4();
+    const ttsStart = performance.now();
+    const { diskPath: audioDiskPath, publicUrl: audioUrl } = await synthesizeSpeechWav(
+      replyText,
+      mode,
+      sessionStore.getVoiceName(),
+      `${turnId}.wav`,
+    );
+    const ttsMs = Math.round(performance.now() - ttsStart);
+
+    // 3. Lip-Sync Animation
+    const lipStart = performance.now();
+    const { videoUrl } = await lipSyncAdapter.animate({
+      photoDiskPath,
+      audioDiskPath,
+      outputFilename: `${turnId}.mp4`,
+    });
+    const lipSyncMs = Math.round(performance.now() - lipStart);
+
+    const now = new Date().toISOString();
+    const userTurn: ChatTurn = {
+      id: uuidv4(),
+      role: 'user',
+      mode,
+      text: message.trim(),
+      createdAt: now,
+    };
+    const assistantTurn: ChatTurn = {
+      id: turnId,
+      role: 'assistant',
+      mode,
+      text: replyText,
+      audioUrl,
+      videoUrl,
+      createdAt: now,
+    };
+
+    sessionStore.appendTurns(sessionId, [userTurn, assistantTurn]);
+
+    const payload: TalkResponse = {
+      turn: assistantTurn,
+      metrics: { chatMs, ttsMs, lipSyncMs },
+    };
+
+    res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+
+talkRouter.delete('/:sessionId', (req, res) => {
+  sessionStore.clearHistory(req.params.sessionId);
+  res.status(204).send();
+});
+```
+
+**`backend/src/server.ts`**
+```typescript
+import fs from 'node:fs/promises';
+import cors from 'cors';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { env } from './config/env.js';
+import { avatarRouter } from './routes/avatar.routes.js';
+import { talkRouter } from './routes/talk.routes.js';
+
+await fs.mkdir(env.storageDir, { recursive: true });
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// Serve uploaded photos, generated WAVs, and rendered MP4s
+app.use('/media', express.static(env.storageDir));
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, lipSyncProvider: env.lipSyncProvider });
+});
+
+app.use('/api/avatar', avatarRouter);
+app.use('/api/talk', talkRouter);
+
+app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[Backend Error]', err);
+  res.status(500).json({ error: err.message || 'Internal Server Error' });
+});
+
+app.listen(env.port, () => {
+  console.log(`TalkingFace API running at http://localhost:${env.port} (${env.lipSyncProvider})`);
+});
+```
+
+---
+
+### 6. Frontend Implementation (`frontend/`)
+
+#### `frontend/package.json`
+```json
+{
+  "name": "@talking-face/frontend",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@talking-face/shared": "*",
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}
+```
+
+#### `frontend/tsconfig.json`
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+```
+
+#### `frontend/vite.config.ts`
+```typescript
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': 'http://localhost:4000',
+      '/media': 'http://localhost:4000',
+    },
+  },
+});
+```
+
+#### `frontend/index.html`
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gemini Bilingual Talking Face</title>
+  </head>
+  <body class="bg-slate-950 text-slate-100 antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+```
+
+#### `frontend/src/index.css` & `frontend/src/main.tsx`
+```css
+/* frontend/src/index.css */
+@import "tailwindcss";
+```
+
+```tsx
+// frontend/src/main.tsx
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './index.css';
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
+```
+
+#### `frontend/src/services/api.ts`
+```typescript
+import type { AvatarConfig, TalkRequest, TalkResponse, VoiceName } from '@talking-face/shared';
+
+async function handleJson<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getAvatarConfig(): Promise<AvatarConfig> {
+    return fetch('/api/avatar').then(handleJson<AvatarConfig>);
+  },
+
+  uploadPhoto(file: File): Promise<AvatarConfig> {
+    const form = new FormData();
+    form.append('photo', file);
+    return fetch('/api/avatar/photo', { method: 'POST', body: form }).then(
+      handleJson<AvatarConfig>,
+    );
+  },
+
+  updateVoice(voiceName: VoiceName): Promise<AvatarConfig> {
+    return fetch('/api/avatar/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voiceName }),
+    }).then(handleJson<AvatarConfig>);
+  },
+
+  sendTalkTurn(payload: TalkRequest): Promise<TalkResponse> {
+    return fetch('/api/talk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then(handleJson<TalkResponse>);
+  },
+
+  resetSession(sessionId: string): Promise<void> {
+    return fetch(`/api/talk/${sessionId}`, { method: 'DELETE' }).then((res) => {
+      if (!res.ok) throw new Error(`Failed to reset session (${res.status})`);
+    });
+  },
+};
+```
+
+#### `frontend/src/components/ModeToggle.tsx`
+```tsx
+import type { ChatMode } from '@talking-face/shared';
+import { Languages } from 'lucide-react';
+
+interface ModeToggleProps {
+  mode: ChatMode;
+  onChange: (mode: ChatMode) => void;
+  disabled?: boolean;
+}
+
+export function ModeToggle({ mode, onChange, disabled }: ModeToggleProps) {
+  return (
+    <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/90 p-1.5">
+      <Languages className="ml-1.5 h-4 w-4 text-slate-400" />
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => onChange('en')}
+        className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+          mode === 'en'
+            ? 'bg-indigo-600 text-white shadow'
+            : 'text-slate-400 hover:text-slate-200'
+        }`}
+      >
+        English Mode
+      </button>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => onChange('zh-TW')}
+        className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+          mode === 'zh-TW'
+            ? 'bg-emerald-600 text-white shadow'
+            : 'text-slate-400 hover:text-slate-200'
+        }`}
+      >
+        繁體中文模式
+      </button>
+    </div>
+  );
+}
+```
+
+#### `frontend/src/components/AvatarConfigurator.tsx`
+```tsx
+import type { AvatarConfig, VoiceName } from '@talking-face/shared';
+import { Upload, Volume2 } from 'lucide-react';
+import { useRef, useState } from 'react';
+
+const VOICES: { name: VoiceName; label: string }[] = [
+  { name: 'Kore', label: 'Kore (Balanced Female)' },
+  { name: 'Aoede', label: 'Aoede (Warm Female)' },
+  { name: 'Zephyr', label: 'Zephyr (Bright)' },
+  { name: 'Puck', label: 'Puck (Expressive Male)' },
+  { name: 'Fenrir', label: 'Fenrir (Deep Male)' },
+];
+
+interface AvatarConfiguratorProps {
+  config: AvatarConfig;
+  onUploadPhoto: (file: File) => Promise<void>;
+  onChangeVoice: (voice: VoiceName) => Promise<void>;
+}
+
+export function AvatarConfigurator({
+  config,
+  onUploadPhoto,
+  onChangeVoice,
+}: AvatarConfiguratorProps) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+
+  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    try {
+      await onUploadPhoto(file);
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+      <div className="flex items-center gap-3">
+        <input
+          ref={inputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleFileChange}
+          className="hidden"
+        />
+        <button
+          type="button"
+          disabled={uploading}
+          onClick={() => inputRef.current?.click()}
+          className="inline-flex items-center gap-2 rounded-xl bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-100 transition hover:bg-slate-700 disabled:opacity-50"
+        >
+          <Upload className="h-4 w-4 text-indigo-400" />
+          {uploading ? 'Uploading...' : config.photoUrl ? 'Change Photo' : 'Upload Face Photo'}
+        </button>
+
+        <span className="rounded-lg border border-slate-700/80 bg-slate-950 px-2.5 py-1 text-xs text-slate-400">
+          Renderer: <strong className="text-slate-200">{config.lipSyncProvider}</strong>
+        </span>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <Volume2 className="h-4 w-4 text-slate-400" />
+        <select
+          value={config.voiceName}
+          onChange={(e) => onChangeVoice(e.target.value as VoiceName)}
+          className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 outline-none focus:border-indigo-500"
+        >
+          {VOICES.map((v) => (
+            <option key={v.name} value={v.name}>
+              {v.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    </div>
+  );
+}
+```
+
+#### `frontend/src/components/TalkingStage.tsx`
+```tsx
+import type { ChatMode, ChatTurn } from '@talking-face/shared';
+import { RotateCcw, Sparkles, UserCircle2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+
+interface TalkingStageProps {
+  photoUrl: string | null;
+  activeTurn: ChatTurn | null;
+  isGenerating: boolean;
+  mode: ChatMode;
+}
+
+export function TalkingStage({
+  photoUrl,
+  activeTurn,
+  isGenerating,
+  mode,
+}: TalkingStageProps) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+
+  const hasVideo = Boolean(activeTurn?.videoUrl);
+
+  useEffect(() => {
+    if (!activeTurn) return;
+    setIsSpeaking(true);
+
+    if (activeTurn.videoUrl && videoRef.current) {
+      videoRef.current.currentTime = 0;
+      videoRef.current.play().catch(() => setIsSpeaking(false));
+    } else if (activeTurn.audioUrl && audioRef.current) {
+      audioRef.current.currentTime = 0;
+      audioRef.current.play().catch(() => setIsSpeaking(false));
+    }
+  }, [activeTurn]);
+
+  function handleReplay() {
+    if (!activeTurn) return;
+    setIsSpeaking(true);
+    if (activeTurn.videoUrl && videoRef.current) {
+      videoRef.current.currentTime = 0;
+      videoRef.current.play();
+    } else if (activeTurn.audioUrl && audioRef.current) {
+      audioRef.current.currentTime = 0;
+      audioRef.current.play();
+    }
+  }
+
+  return (
+    <div className="relative flex aspect-[4/5] w-full flex-col items-center justify-center overflow-hidden rounded-3xl border border-slate-800 bg-slate-900 shadow-2xl">
+      {/* Status Badge */}
+      <div className="absolute top-4 left-4 z-20 flex items-center gap-2 rounded-full bg-slate-950/80 px-3 py-1.5 text-xs font-medium backdrop-blur">
+        <span
+          className={`h-2 w-2 rounded-full ${
+            isGenerating
+              ? 'animate-ping bg-amber-400'
+              : isSpeaking
+                ? 'animate-pulse bg-emerald-400'
+                : 'bg-slate-500'
+          }`}
+        />
+        <span>
+          {isGenerating
+            ? mode === 'zh-TW'
+              ? '正在思考與合成影像...'
+              : 'Generating speech & lip-sync...'
+            : isSpeaking
+              ? mode === 'zh-TW'
+                ? '說話中'
+                : 'Speaking'
+              : mode === 'zh-TW'
+                ? '待機中'
+                : 'Idle'}
+        </span>
+      </div>
+
+      {/* Replay Button */}
+      {activeTurn && !isGenerating && (
+        <button
+          type="button"
+          onClick={handleReplay}
+          title="Replay response"
+          className="absolute top-4 right-4 z-20 rounded-full bg-slate-950/80 p-2 text-slate-300 backdrop-blur transition hover:bg-slate-800 hover:text-white"
+        >
+          <RotateCcw className="h-4 w-4" />
+        </button>
+      )}
+
+      {/* Portrait / Empty State */}
+      {!photoUrl ? (
+        <div className="flex flex-col items-center gap-3 px-6 text-center text-slate-400">
+          <UserCircle2 className="h-20 w-20 text-slate-700" />
+          <p className="text-sm">
+            Upload a front-facing portrait photo with a neutral closed mouth to configure your avatar.
+          </p>
+        </div>
+      ) : (
+        <>
+          <img
+            src={photoUrl}
+            alt="Configured Avatar"
+            className={`h-full w-full object-cover transition duration-300 ${
+              isSpeaking && !hasVideo ? 'scale-[1.015]' : 'scale-100'
+            }`}
+          />
+
+          {/* Lip-synced MP4 overlay when videoUrl is available */}
+          {hasVideo && (
+            <video
+              ref={videoRef}
+              key={activeTurn?.videoUrl}
+              src={activeTurn?.videoUrl ?? undefined}
+              playsInline
+              onEnded={() => setIsSpeaking(false)}
+              className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-200 ${
+                isSpeaking ? 'opacity-100' : 'pointer-events-none opacity-0'
+              }`}
+            />
+          )}
+
+          {/* Audio-only speaking ring when running in mock-audio mode */}
+          {!hasVideo && activeTurn?.audioUrl && (
+            <audio
+              ref={audioRef}
+              key={activeTurn.audioUrl}
+              src={activeTurn.audioUrl}
+              onEnded={() => setIsSpeaking(false)}
+            />
+          )}
+
+          {isSpeaking && !hasVideo && (
+            <div className="pointer-events-none absolute inset-4 rounded-2xl border-2 border-emerald-400/70 shadow-[0_0_30px_rgba(52,211,153,0.25)]" />
+          )}
+        </>
+      )}
+
+      {/* Subtitle Overlay */}
+      {activeTurn && (
+        <div className="absolute inset-x-4 bottom-4 z-20 rounded-2xl bg-slate-950/80 px-4 py-3 text-center text-sm text-slate-100 backdrop-blur">
+          <Sparkles className="mr-1.5 inline h-3.5 w-3.5 text-indigo-400" />
+          {activeTurn.text}
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+#### `frontend/src/components/ChatPanel.tsx`
+```tsx
+import type { ChatMode, ChatTurn } from '@talking-face/shared';
+import { Mic, MicOff, Send, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+
+interface ChatPanelProps {
+  mode: ChatMode;
+  turns: ChatTurn[];
+  isSending: boolean;
+  disabled: boolean;
+  lastMetrics: { chatMs: number; ttsMs: number; lipSyncMs: number } | null;
+  onSend: (message: string) => Promise<void>;
+  onReset: () => Promise<void>;
+}
+
+export function ChatPanel({
+  mode,
+  turns,
+  isSending,
+  disabled,
+  lastMetrics,
+  onSend,
+  onReset,
+}: ChatPanelProps) {
+  const [input, setInput] = useState('');
+  const [listening, setListening] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [turns]);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!input.trim() || isSending || disabled) return;
+    const text = input.trim();
+    setInput('');
+    await onSend(text);
+  }
+
+  function handleVoiceInput() {
+    const SpeechRecognition =
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: any }).webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      alert('Speech recognition is not supported in this browser.');
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = mode === 'zh-TW' ? 'cmn-Hant-TW' : 'en-US';
+    recognition.interimResults = false;
+
+    setListening(true);
+    recognition.onresult = (event: any) => {
+      const transcript = event.results?.[0]?.[0]?.transcript ?? '';
+      setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+    };
+    recognition.onend = () => setListening(false);
+    recognition.onerror = () => setListening(false);
+    recognition.start();
+  }
+
+  return (
+    <div className="flex h-[680px] flex-col rounded-3xl border border-slate-800 bg-slate-900/70">
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+        <div>
+          <h2 className="text-base font-semibold text-white">Gemini Conversation</h2>
+          <p className="text-xs text-slate-400">
+            Active mode:{' '}
+            <span className={mode === 'en' ? 'text-indigo-400' : 'text-emerald-400'}>
+              {mode === 'en' ? 'English (en-US)' : '繁體中文 (cmn-tw)'}
+            </span>
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onReset}
+          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Clear
+        </button>
+      </div>
+
+      {/* Transcript */}
+      <div className="flex-1 space-y-3 overflow-y-auto p-5">
+        {turns.length === 0 && (
+          <div className="mt-16 text-center text-sm text-slate-500">
+            {mode === 'zh-TW'
+              ? '上傳頭像後，輸入或說出繁體中文即可開始對話。'
+              : 'Upload a portrait photo, then type or speak to start chatting.'}
+          </div>
+        )}
+
+        {turns.map((turn) => (
+          <div
+            key={turn.id}
+            className={`flex ${turn.role === 'user' ? 'justify-end' : 'justify-start'}`}
+          >
+            <div
+              className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                turn.role === 'user'
+                  ? 'bg-indigo-600 text-white'
+                  : 'border border-slate-800 bg-slate-950 text-slate-200'
+              }`}
+            >
+              <div className="mb-1 text-[10px] uppercase tracking-wider opacity-60">
+                {turn.role === 'user' ? 'You' : 'Avatar'} • {turn.mode}
+              </div>
+              {turn.text}
+            </div>
+          </div>
+        ))}
+        <div ref={endRef} />
+      </div>
+
+      {/* Latency Telemetry */}
+      {lastMetrics && (
+        <div className="border-t border-slate-800/80 px-5 py-1.5 text-[11px] text-slate-500">
+          Last turn — LLM: {lastMetrics.chatMs}ms • TTS: {lastMetrics.ttsMs}ms • LipSync:{' '}
+          {lastMetrics.lipSyncMs}ms
+        </div>
+      )}
+
+      {/* Input Bar */}
+      <form onSubmit={handleSubmit} className="flex items-center gap-2 border-t border-slate-800 p-4">
+        <button
+          type="button"
+          disabled={disabled || isSending}
+          onClick={handleVoiceInput}
+          className={`rounded-xl p-2.5 transition ${
+            listening
+              ? 'bg-rose-600 text-white'
+              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+          }`}
+          title="Dictate message"
+        >
+          {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+        </button>
+
+        <input
+          type="text"
+          value={input}
+          disabled={disabled || isSending}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder={
+            disabled
+              ? 'Upload a face photo first...'
+              : mode === 'zh-TW'
+                ? '輸入繁體中文訊息...'
+                : 'Type an English message...'
+          }
+          className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-indigo-500 disabled:opacity-50"
+        />
+
+        <button
+          type="submit"
+          disabled={disabled || isSending || !input.trim()}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+        >
+          <Send className="h-4 w-4" />
+          {isSending ? 'Working...' : 'Send'}
+        </button>
+      </form>
+    </div>
+  );
+}
+```
+
+#### `frontend/src/App.tsx`
+```tsx
+import type { AvatarConfig, ChatMode, ChatTurn, VoiceName } from '@talking-face/shared';
+import { useEffect, useMemo, useState } from 'react';
+import { AvatarConfigurator } from './components/AvatarConfigurator';
+import { ChatPanel } from './components/ChatPanel';
+import { ModeToggle } from './components/ModeToggle';
+import { TalkingStage } from './components/TalkingStage';
+import { api } from './services/api';
+
+export default function App() {
+  const sessionId = useMemo(() => crypto.randomUUID(), []);
+  const [mode, setMode] = useState<ChatMode>('en');
+  const [avatarConfig, setAvatarConfig] = useState<AvatarConfig>({
+    photoUrl: null,
+    voiceName: 'Kore',
+    lipSyncProvider: 'mock-audio',
+  });
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [activeTurn, setActiveTurn] = useState<ChatTurn | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lastMetrics, setLastMetrics] = useState<{
+    chatMs: number;
+    ttsMs: number;
+    lipSyncMs: number;
+  } | null>(null);
+
+  useEffect(() => {
+    api.getAvatarConfig().then(setAvatarConfig).catch((e) => setError(e.message));
+  }, []);
+
+  async function handleUploadPhoto(file: File) {
+    setError(null);
+    const updated = await api.uploadPhoto(file);
+    setAvatarConfig(updated);
+  }
+
+  async function handleChangeVoice(voiceName: VoiceName) {
+    setError(null);
+    const updated = await api.updateVoice(voiceName);
+    setAvatarConfig(updated);
+  }
+
+  async function handleSend(message: string) {
+    setError(null);
+    const optimisticUserTurn: ChatTurn = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      mode,
+      text: message,
+      createdAt: new Date().toISOString(),
+    };
+    setTurns((prev) => [...prev, optimisticUserTurn]);
+    setIsSending(true);
+
+    try {
+      const result = await api.sendTalkTurn({ sessionId, message, mode });
+      setTurns((prev) => [...prev, result.turn]);
+      setActiveTurn(result.turn);
+      setLastMetrics(result.metrics);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Request failed');
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  async function handleReset() {
+    await api.resetSession(sessionId);
+    setTurns([]);
+    setActiveTurn(null);
+    setLastMetrics(null);
+  }
+
+  return (
+    <div className="mx-auto min-h-screen max-w-6xl px-4 py-6">
+      <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-white">
+            Gemini Bilingual Talking Face
+          </h1>
+          <p className="text-sm text-slate-400">
+            Configure with a portrait photo • Switch seamlessly between English & Traditional Chinese
+          </p>
+        </div>
+
+        <ModeToggle mode={mode} onChange={setMode} disabled={isSending} />
+      </header>
+
+      {error && (
+        <div className="mb-4 rounded-xl border border-rose-500/40 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">
+          {error}
+        </div>
+      )}
+
+      <main className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <section className="space-y-4 lg:col-span-5">
+          <TalkingStage
+            photoUrl={avatarConfig.photoUrl}
+            activeTurn={activeTurn}
+            isGenerating={isSending}
+            mode={mode}
+          />
+          <AvatarConfigurator
+            config={avatarConfig}
+            onUploadPhoto={handleUploadPhoto}
+            onChangeVoice={handleChangeVoice}
+          />
+        </section>
+
+        <section className="lg:col-span-7">
+          <ChatPanel
+            mode={mode}
+            turns={turns}
+            isSending={isSending}
+            disabled={!avatarConfig.photoUrl}
+            lastMetrics={lastMetrics}
+            onSend={handleSend}
+            onReset={handleReset}
+          />
+        </section>
+      </main>
+    </div>
+  );
+}
+```
+
+---
+
+### 7. Running the Application
+
+1. **Install dependencies:**
+   ```bash
+   cp .env.example .env
+   # Add your GEMINI_API_KEY to .env
+   npm install
+   ```
+2. **Start in Audio-Preview Mode (No GPU needed yet):**
+   Keep `LIPSYNC_PROVIDER=mock-audio` in `.env`, then run:
+   ```bash
+   npm run dev
+   ```
+   Open `http://localhost:5173`, upload a face photo, and test both **English Mode** and **繁體中文模式**. You will immediately hear Gemini speaking both languages with the same voice identity.
+3. **Enable Full Lip-Sync Video:**
+   * **Local GPU (SadTalker):** Set `LIPSYNC_PROVIDER=sadtalker` and point `SADTALKER_SCRIPT` to your local `SadTalker/inference.py`.
+   * **Remote GPU / Ditto Microservice:** Set `LIPSYNC_PROVIDER=http-worker` and point `LIPSYNC_WORKER_URL` to a FastAPI endpoint accepting `multipart/form-data` (`image`, `audio`) and returning `video/mp4`. The frontend `TalkingStage` will automatically switch to playing the rendered `.mp4` with full lip movement.

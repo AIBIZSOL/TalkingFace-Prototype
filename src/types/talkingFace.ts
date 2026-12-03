@@ -16,6 +16,8 @@ export const ALLOWED_MODES: readonly ChatMode[] = ['en', 'zh-TW'];
 
 export interface AvatarConfig {
   photoUrl: string | null;
+  /** Anime-style version of the portrait, once generated. */
+  cartoonUrl: string | null;
   voiceName: VoiceName;
   lipSyncProvider: LipSyncProviderName;
 }

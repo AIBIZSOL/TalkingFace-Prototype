@@ -11,6 +11,7 @@ import { env } from '../config/env.ts';
 
 interface PersistedAvatarMeta {
   photoFilename: string | null;
+  cartoonFilename?: string | null;
   voiceName: VoiceName;
 }
 
@@ -20,6 +21,7 @@ const metaPath = path.resolve(env.storageDir, 'avatar-config.json');
 class SessionStore {
   private photoDiskPath: string | null = null;
   private photoUrl: string | null = null;
+  private cartoonFilename: string | null = null;
   private voiceName: VoiceName = 'Kore';
   private histories = new Map<string, ChatTurn[]>();
 
@@ -46,6 +48,12 @@ class SessionStore {
         ) {
           this.photoDiskPath = resolved;
           this.photoUrl = `/media/uploads/${safeName}`;
+
+          if (parsed.cartoonFilename) {
+            const cartoonName = path.basename(parsed.cartoonFilename);
+            const cartoonPath = path.resolve(uploadsDir, cartoonName);
+            if (fsSync.existsSync(cartoonPath)) this.cartoonFilename = cartoonName;
+          }
         }
       }
     } catch {
@@ -57,6 +65,7 @@ class SessionStore {
     await fs.mkdir(env.storageDir, { recursive: true });
     const payload: PersistedAvatarMeta = {
       photoFilename: this.photoDiskPath ? path.basename(this.photoDiskPath) : null,
+      cartoonFilename: this.cartoonFilename,
       voiceName: this.voiceName,
     };
     await fs.writeFile(metaPath, JSON.stringify(payload, null, 2), 'utf8');
@@ -65,6 +74,7 @@ class SessionStore {
   getAvatarConfig(): AvatarConfig {
     return {
       photoUrl: this.photoUrl,
+      cartoonUrl: this.cartoonFilename ? `/media/uploads/${this.cartoonFilename}` : null,
       voiceName: this.voiceName,
       lipSyncProvider: env.lipSyncProvider,
     };
@@ -85,6 +95,13 @@ class SessionStore {
     }
     this.photoDiskPath = resolved;
     this.photoUrl = publicUrl;
+    this.cartoonFilename = null; // belongs to the previous photo
+    await this.persistAvatarMeta();
+    return this.getAvatarConfig();
+  }
+
+  async setCartoon(filename: string): Promise<AvatarConfig> {
+    this.cartoonFilename = path.basename(filename);
     await this.persistAvatarMeta();
     return this.getAvatarConfig();
   }

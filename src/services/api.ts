@@ -27,6 +27,10 @@ export const api = {
     }).then(handleJson<AvatarConfig>);
   },
 
+  generateCartoon(): Promise<AvatarConfig> {
+    return fetch('/api/avatar/cartoon', { method: 'POST' }).then(handleJson<AvatarConfig>);
+  },
+
   updateVoice(voiceName: VoiceName): Promise<AvatarConfig> {
     return fetch('/api/avatar/config', {
       method: 'PATCH',

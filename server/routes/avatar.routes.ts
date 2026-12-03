@@ -5,6 +5,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import multer from 'multer';
 import { ALLOWED_VOICES, type VoiceName } from '../../src/types/talkingFace.ts';
 import { env } from '../config/env.ts';
+import { generateCartoonPortrait } from '../services/geminiCartoon.service.ts';
 import { sessionStore } from '../services/sessionStore.service.ts';
 
 const uploadDir = path.resolve(env.storageDir, 'uploads');
@@ -68,6 +69,36 @@ avatarRouter.post(
     }
   },
 );
+
+let cartoonJob: Promise<unknown> | null = null;
+
+avatarRouter.post('/cartoon', async (_req, res, next) => {
+  try {
+    const photoPath = sessionStore.getPhotoDiskPath();
+    if (!photoPath) {
+      res.status(400).json({ error: 'Upload a portrait photo first.' });
+      return;
+    }
+    if (cartoonJob) {
+      res.status(409).json({ error: 'A cartoon is already being generated.' });
+      return;
+    }
+    const job = generateCartoonPortrait(photoPath);
+    cartoonJob = job;
+    try {
+      const { filename } = await job;
+      // Ignore the result if a different photo was uploaded meanwhile.
+      if (sessionStore.getPhotoDiskPath() === photoPath) {
+        await sessionStore.setCartoon(filename);
+      }
+    } finally {
+      cartoonJob = null;
+    }
+    res.json(sessionStore.getAvatarConfig());
+  } catch (err) {
+    next(err);
+  }
+});
 
 avatarRouter.patch('/config', async (req, res, next) => {
   try {

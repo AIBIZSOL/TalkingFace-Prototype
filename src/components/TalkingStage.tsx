@@ -1,23 +1,40 @@
-import { Loader2, RotateCcw, Upload, User, Volume2 } from 'lucide-react';
+import { Loader2, RefreshCw, RotateCcw, Sparkles, Upload, User, Volume2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { prepareCartoonMouth, renderCartoonFrame, type CartoonMouth } from '../lib/cartoonMouth.ts';
+import { buildFaceRig, renderFaceRig, type FaceRig } from '../lib/faceRig.ts';
+import { readSpeechFeatures, VisemeTracker, type SpeechFeatures } from '../lib/visemes.ts';
 import type { ChatMode, ChatTurn } from '../types/talkingFace.ts';
+
+export type AvatarStyle = 'photo' | 'anime';
 
 interface TalkingStageProps {
   photoUrl: string | null;
+  cartoonUrl: string | null;
+  avatarStyle: AvatarStyle;
+  isGeneratingCartoon: boolean;
   activeTurn: ChatTurn | null;
   replayNonce: number;
   isGenerating: boolean;
   mode: ChatMode;
   onUploadPhoto: (file: File) => Promise<void>;
+  onChangeStyle: (style: AvatarStyle) => void;
+  onGenerateCartoon: () => Promise<void>;
 }
+
+type RigStatus = 'idle' | 'loading' | 'ready' | 'no-face' | 'error';
 
 export function TalkingStage({
   photoUrl,
+  cartoonUrl,
+  avatarStyle,
+  isGeneratingCartoon,
   activeTurn,
   replayNonce,
   isGenerating,
   mode,
   onUploadPhoto,
+  onChangeStyle,
+  onGenerateCartoon,
 }: TalkingStageProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -26,17 +43,105 @@ export function TalkingStage({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const sourceConnectedRef = useRef<HTMLAudioElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const energyRef = useRef(0);
+  const featuresRef = useRef<SpeechFeatures | null>(null);
+  const opennessRef = useRef(0);
+  const visemesRef = useRef(new VisemeTracker());
+  const mouthRafRef = useRef<number | null>(null);
 
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speechEnergy, setSpeechEnergy] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [imageError, setImageError] = useState(false);
+  const [rig, setRig] = useState<FaceRig | null>(null);
+  const [cartoonMouth, setCartoonMouth] = useState<CartoonMouth | null>(null);
+  const [rigStatus, setRigStatus] = useState<RigStatus>('idle');
 
   const hasVideo = Boolean(activeTurn?.videoUrl);
+  const isAnime = avatarStyle === 'anime';
+  // In anime style, show the cartoon once it exists (the photo until then).
+  const displayUrl = isAnime && cartoonUrl ? cartoonUrl : photoUrl;
+  const cartoonActive = isAnime && Boolean(cartoonUrl);
 
   useEffect(() => {
     setImageError(false);
-  }, [photoUrl]);
+  }, [displayUrl]);
+
+  // Locate the face once per image so the mouth can be animated in-browser.
+  useEffect(() => {
+    setRig(null);
+    setCartoonMouth(null);
+    if (!displayUrl) {
+      setRigStatus('idle');
+      return;
+    }
+    let cancelled = false;
+    setRigStatus('loading');
+    buildFaceRig(displayUrl)
+      .then((built) => {
+        if (cancelled) return;
+        setCartoonMouth(built && cartoonActive ? prepareCartoonMouth(built) : null);
+        setRig(built);
+        setRigStatus(built ? 'ready' : 'no-face');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.warn('Lip-sync face rig failed:', err);
+        setRigStatus('error');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [displayUrl, cartoonActive]);
+
+  // Draw the resting face as soon as the rig is ready.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!rig || !canvas) return;
+    canvas.width = rig.width;
+    canvas.height = rig.height;
+    opennessRef.current = 0;
+    visemesRef.current.reset();
+    const ctx = canvas.getContext('2d');
+    if (ctx) renderFaceRig(ctx, rig, 0);
+  }, [rig]);
+
+  // Animate the mouth while audio is playing.
+  const animateMouth = rig !== null && !hasVideo && isSpeaking;
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!rig || !ctx) return;
+
+    const tick = () => {
+      let keepGoing: boolean;
+      if (cartoonMouth) {
+        // Cartoon: pick a mouth shape for each sound.
+        const tracker = visemesRef.current;
+        const pose = tracker.update(animateMouth ? featuresRef.current : null);
+        renderCartoonFrame(ctx, rig, cartoonMouth, pose, animateMouth || !tracker.isAtRest());
+        keepGoing = animateMouth || !tracker.isAtRest();
+        if (!keepGoing) renderCartoonFrame(ctx, rig, cartoonMouth, pose, false);
+      } else {
+        // Photo: open the jaw with the loudness.
+        const energy = animateMouth ? energyRef.current : 0;
+        const target = Math.min(1, Math.max(0, (energy - 0.06) / 0.55));
+        const current = opennessRef.current;
+        // Open quickly, close a bit slower, like a real jaw.
+        const next = current + (target - current) * (target > current ? 0.55 : 0.3);
+        opennessRef.current = next < 0.01 ? 0 : next;
+        renderFaceRig(ctx, rig, opennessRef.current);
+        keepGoing = animateMouth || opennessRef.current > 0;
+      }
+      mouthRafRef.current = keepGoing ? requestAnimationFrame(tick) : null;
+    };
+    mouthRafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (mouthRafRef.current !== null) cancelAnimationFrame(mouthRafRef.current);
+      mouthRafRef.current = null;
+    };
+  }, [rig, cartoonMouth, animateMouth]);
 
   useEffect(() => {
     return () => {
@@ -52,6 +157,8 @@ export function TalkingStage({
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    energyRef.current = 0;
+    featuresRef.current = null;
     setSpeechEnergy(0);
   }
 
@@ -73,7 +180,9 @@ export function TalkingStage({
       if (sourceConnectedRef.current !== audioEl) {
         const source = audioCtxRef.current.createMediaElementSource(audioEl);
         const analyser = audioCtxRef.current.createAnalyser();
-        analyser.fftSize = 256;
+        // 1024 gives ~47 Hz frequency bins: enough to tell vowels apart.
+        analyser.fftSize = 1024;
+        analyser.smoothingTimeConstant = 0.5;
         source.connect(analyser);
         analyser.connect(audioCtxRef.current.destination);
         analyserRef.current = analyser;
@@ -82,17 +191,14 @@ export function TalkingStage({
 
       const analyser = analyserRef.current;
       if (!analyser) return;
-      const buffer = new Uint8Array(analyser.frequencyBinCount);
+      const timeBuf = new Uint8Array(analyser.fftSize);
+      const freqBuf = new Float32Array(analyser.frequencyBinCount);
 
       const tick = () => {
-        analyser.getByteTimeDomainData(buffer);
-        let sum = 0;
-        for (let i = 0; i < buffer.length; i += 1) {
-          const centered = (buffer[i] - 128) / 128;
-          sum += centered * centered;
-        }
-        const rms = Math.sqrt(sum / buffer.length);
-        setSpeechEnergy(Math.min(1, rms * 4.2));
+        const features = readSpeechFeatures(analyser, timeBuf, freqBuf);
+        featuresRef.current = features;
+        energyRef.current = features.energy;
+        setSpeechEnergy(features.energy);
         rafRef.current = requestAnimationFrame(tick);
       };
 
@@ -237,15 +343,136 @@ export function TalkingStage({
       ) : (
         <>
           <img
-            src={photoUrl}
+            src={displayUrl ?? undefined}
             alt="Configured talking avatar portrait"
             referrerPolicy="no-referrer"
             onError={() => setImageError(true)}
             style={{
               transform: `scale(${portraitScale.toFixed(4)})`,
             }}
-            className="h-full w-full object-cover transition-transform duration-100 ease-out will-change-transform"
+            className={`h-full w-full object-cover transition-transform duration-100 ease-out will-change-transform ${
+              rig ? 'invisible' : ''
+            }`}
           />
+
+          {/* In-browser lip-sync: the portrait redrawn with a moving mouth */}
+          <canvas
+            ref={canvasRef}
+            aria-hidden="true"
+            style={{
+              transform: `scale(${portraitScale.toFixed(4)})`,
+            }}
+            className={`absolute inset-0 h-full w-full object-cover transition-transform duration-100 ease-out will-change-transform ${
+              rig ? '' : 'hidden'
+            }`}
+          />
+
+          {(rigStatus === 'loading' || rigStatus === 'no-face' || rigStatus === 'error') && (
+            <div className="absolute top-14 left-4 z-20 rounded-lg border border-slate-700/70 bg-slate-950/80 px-3 py-1.5 text-xs text-slate-300 backdrop-blur-sm">
+              {rigStatus === 'loading'
+                ? mode === 'zh-TW'
+                  ? '正在偵測臉部…'
+                  : 'Detecting face…'
+                : rigStatus === 'no-face'
+                  ? cartoonActive
+                    ? mode === 'zh-TW'
+                      ? '動漫圖中未偵測到臉部，請重新生成'
+                      : 'No face found in the cartoon: try regenerating'
+                    : mode === 'zh-TW'
+                      ? '未偵測到臉部，僅播放語音'
+                      : 'No face found: audio only'
+                  : mode === 'zh-TW'
+                    ? '嘴型動畫載入失敗'
+                    : 'Lip animation failed to load'}
+            </div>
+          )}
+
+          {/* Photo / Anime style switch */}
+          <div className="absolute top-16 right-4 z-20 flex items-center gap-1.5">
+            {cartoonActive && !isGeneratingCartoon && (
+              <button
+                type="button"
+                onClick={() => void onGenerateCartoon()}
+                title={mode === 'zh-TW' ? '重新生成動漫頭像' : 'Regenerate anime avatar'}
+                aria-label={mode === 'zh-TW' ? '重新生成動漫頭像' : 'Regenerate anime avatar'}
+                className="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-slate-700/70 bg-slate-950/80 text-slate-300 backdrop-blur-sm transition-colors duration-150 hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+            <div
+              role="radiogroup"
+              aria-label={mode === 'zh-TW' ? '頭像風格' : 'Avatar style'}
+              className="inline-flex rounded-lg border border-slate-700/70 bg-slate-950/80 p-0.5 text-xs font-medium backdrop-blur-sm"
+            >
+              {(['photo', 'anime'] as const).map((style) => (
+                <button
+                  key={style}
+                  type="button"
+                  role="radio"
+                  aria-checked={avatarStyle === style}
+                  onClick={() => onChangeStyle(style)}
+                  className={`min-h-[28px] rounded-md px-2.5 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 ${
+                    avatarStyle === style
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {style === 'photo'
+                    ? mode === 'zh-TW'
+                      ? '照片'
+                      : 'Photo'
+                    : mode === 'zh-TW'
+                      ? '動漫'
+                      : 'Anime'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Anime style chosen but no cartoon yet */}
+          {isAnime && !cartoonUrl && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-950/55 px-6 backdrop-blur-[2px]">
+              <div className="flex max-w-xs flex-col items-center gap-3 rounded-2xl border border-slate-700/80 bg-slate-950/90 p-5 text-center">
+                <Sparkles className="h-6 w-6 text-amber-300" aria-hidden="true" />
+                <p className="text-sm font-medium text-slate-100">
+                  {mode === 'zh-TW' ? '把照片變成動漫角色' : 'Turn your photo into an anime character'}
+                </p>
+                <p className="text-xs leading-relaxed text-slate-400">
+                  {mode === 'zh-TW'
+                    ? '以手繪日本動畫電影風格重新繪製，嘴型會隨語音變化。約需 10 至 30 秒。'
+                    : 'Redrawn in a hand-painted Japanese animated-film style, with mouth shapes that follow the speech. Takes about 10–30 seconds.'}
+                </p>
+                <button
+                  type="button"
+                  disabled={isGeneratingCartoon}
+                  onClick={() => void onGenerateCartoon()}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors duration-150 hover:bg-indigo-500 disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
+                >
+                  {isGeneratingCartoon ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  {isGeneratingCartoon
+                    ? mode === 'zh-TW'
+                      ? '繪製中…'
+                      : 'Drawing…'
+                    : mode === 'zh-TW'
+                      ? '生成動漫頭像'
+                      : 'Create anime avatar'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Regenerating an existing cartoon */}
+          {cartoonActive && isGeneratingCartoon && (
+            <div className="absolute top-28 right-4 z-20 inline-flex items-center gap-2 rounded-lg border border-slate-700/70 bg-slate-950/80 px-3 py-1.5 text-xs text-slate-300 backdrop-blur-sm">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" aria-hidden="true" />
+              {mode === 'zh-TW' ? '重新繪製中…' : 'Redrawing…'}
+            </div>
+          )}
 
           {/* Lip-synced MP4 overlay when videoUrl is provided by SadTalker or HTTP worker */}
           {hasVideo && (

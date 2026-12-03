@@ -2,7 +2,7 @@ import { AlertCircle } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { AvatarConfigurator } from './components/AvatarConfigurator.tsx';
 import { ChatPanel } from './components/ChatPanel.tsx';
-import { TalkingStage } from './components/TalkingStage.tsx';
+import { TalkingStage, type AvatarStyle } from './components/TalkingStage.tsx';
 import { api } from './services/api.ts';
 import type {
   AvatarConfig,
@@ -17,6 +17,7 @@ export default function App() {
   const [mode, setMode] = useState<ChatMode>('en');
   const [avatarConfig, setAvatarConfig] = useState<AvatarConfig>({
     photoUrl: null,
+    cartoonUrl: null,
     voiceName: 'Kore',
     lipSyncProvider: 'mock-audio',
   });
@@ -25,6 +26,10 @@ export default function App() {
   const [replayNonce, setReplayNonce] = useState(0);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>(() =>
+    localStorage.getItem('avatarStyle') === 'anime' ? 'anime' : 'photo',
+  );
+  const [isGeneratingCartoon, setIsGeneratingCartoon] = useState(false);
   const [lastMetrics, setLastMetrics] = useState<PipelineMetrics | null>(null);
 
   useEffect(() => {
@@ -45,6 +50,24 @@ export default function App() {
       setAvatarConfig(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Photo upload failed.');
+    }
+  }
+
+  function handleChangeStyle(style: AvatarStyle) {
+    setAvatarStyle(style);
+    localStorage.setItem('avatarStyle', style);
+  }
+
+  async function handleGenerateCartoon() {
+    setError(null);
+    setIsGeneratingCartoon(true);
+    try {
+      const updated = await api.generateCartoon();
+      setAvatarConfig(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Anime conversion failed.');
+    } finally {
+      setIsGeneratingCartoon(false);
     }
   }
 
@@ -147,6 +170,11 @@ export default function App() {
           <section className="space-y-4 lg:col-span-5">
             <TalkingStage
               photoUrl={avatarConfig.photoUrl}
+              cartoonUrl={avatarConfig.cartoonUrl}
+              avatarStyle={avatarStyle}
+              isGeneratingCartoon={isGeneratingCartoon}
+              onChangeStyle={handleChangeStyle}
+              onGenerateCartoon={handleGenerateCartoon}
               activeTurn={activeTurn}
               replayNonce={replayNonce}
               isGenerating={isSending}

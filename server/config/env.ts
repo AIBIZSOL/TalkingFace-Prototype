@@ -15,6 +15,7 @@ export const env = {
   nodeEnv: process.env.NODE_ENV ?? 'development',
   geminiChatModel: 'gemini-4-hydrogen',
   geminiTtsModel: 'gemini-3.8-flash-lite-tts',
+  geminiImageModel: process.env.GEMINI_IMAGE_MODEL ?? 'gemini-3.1-flash-image',
   lipSyncProvider,
   sadTalkerPython: process.env.SADTALKER_PYTHON ?? 'python',
   sadTalkerScript: process.env.SADTALKER_SCRIPT ?? './SadTalker/inference.py',
